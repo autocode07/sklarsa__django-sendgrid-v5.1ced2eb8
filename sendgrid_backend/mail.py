@@ -397,8 +397,7 @@ class SendgridBackend(BaseEmailBackend):
                     or reply_to.name != mail.reply_to.name
                 ):
                     raise ValueError(
-                        "Sendgrid only allows 1 email in the reply-to field.  "
-                        + "Reply-To header value != reply_to property value."
+                        "Sendgrid only allows 1 email in the reply-to field.  " + "Reply-To header value != reply_to property value."
                     )
 
             if not isinstance(msg.reply_to, str):
