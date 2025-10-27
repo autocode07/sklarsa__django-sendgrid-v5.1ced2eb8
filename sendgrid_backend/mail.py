@@ -66,6 +66,43 @@ class SendgridBackend(BaseEmailBackend):
     if TYPE_CHECKING:
         fail_silently = False
 
+    def send_messages(self, email_messages: Iterable[EmailMessage]) -> int:
+        """
+        Sends a list of EmailMessage objects via Sendgrid's HTTP API.
+        Returns an integer representing the number of messages sent.
+
+        This implements django's BaseEmailBackend.send_messages method
+        """
+        if self.stream:
+            self.echo_to_output_stream(email_messages)
+        success = 0
+        for msg in email_messages:
+            data = self._build_sg_mail(msg)
+
+            fail_flag = True
+            try:
+                resp = self.sg.client.mail.send.post(request_body=data)
+                msg.extra_headers["status"] = resp.status_code
+                x_message_id = resp.headers.get("x-message-id", None)
+                if x_message_id:
+                    msg.extra_headers["message_id"] = x_message_id
+                else:
+                    logger.warning("No x_message_id header received from sendgrid api")
+                success += 1
+                fail_flag = False
+            except HTTPError as e:
+                message = getattr(e, "body", None)
+                logger.error(
+                    "Failed to send email, error: %s, response body: %s" % (e, message)
+                )
+                if not self.fail_silently:
+                    raise
+            finally:
+                sendgrid_email_sent.send(
+                    sender=self.__class__, message=msg, fail_flag=fail_flag
+                )
+        return success
+
     def __init__(self, *args, **kwargs):
         super(SendgridBackend, self).__init__(*args, **kwargs)
 
@@ -110,244 +147,6 @@ class SendgridBackend(BaseEmailBackend):
         if get_django_setting("SENDGRID_ECHO_TO_STDOUT"):
             self._lock = threading.RLock()
             self.stream = kwargs.pop("stream", sys.stdout)
-
-    @staticmethod
-    def _write_to_stream(stream: io.TextIOBase, message: EmailMessage) -> None:
-        """
-        Internal method used to serialize an email in plaintext to a stream
-        """
-        assert stream is not None
-
-        msg = message.message()
-        msg_data = msg.as_bytes()
-        charset = (
-            msg.get_charset().get_output_charset() if msg.get_charset() else "utf-8"
-        )
-        msg_data = msg_data.decode(charset)
-        stream.write("%s\n" % msg_data)
-        stream.write("-" * 79)
-        stream.write("\n")
-
-    def echo_to_output_stream(self, email_messages: Iterable[EmailMessage]) -> None:
-        """
-        Write all messages to the stream in a thread-safe way.
-        """
-        assert self._lock is not None
-        assert self.stream is not None
-
-        if not email_messages:
-            return
-        with self._lock:
-            try:
-                stream_created = self.open()
-                for message in email_messages:
-                    self._write_to_stream(self.stream, message)
-                    self.stream.flush()  # flush after each message
-                if stream_created:
-                    self.close()
-            except Exception:
-                if not self.fail_silently:
-                    raise
-
-    def send_messages(self, email_messages: Iterable[EmailMessage]) -> int:
-        """
-        Sends a list of EmailMessage objects via Sendgrid's HTTP API.
-        Returns an integer representing the number of messages sent.
-
-        This implements django's BaseEmailBackend.send_messages method
-        """
-        if self.stream:
-            self.echo_to_output_stream(email_messages)
-        success = 0
-        for msg in email_messages:
-            data = self._build_sg_mail(msg)
-
-            fail_flag = True
-            try:
-                resp = self.sg.client.mail.send.post(request_body=data)
-                msg.extra_headers["status"] = resp.status_code
-                x_message_id = resp.headers.get("x-message-id", None)
-                if x_message_id:
-                    msg.extra_headers["message_id"] = x_message_id
-                else:
-                    logger.warning("No x_message_id header received from sendgrid api")
-                success += 1
-                fail_flag = False
-            except HTTPError as e:
-                message = getattr(e, "body", None)
-                logger.error(
-                    "Failed to send email, error: %s, response body: %s" % (e, message)
-                )
-                if not self.fail_silently:
-                    raise
-            finally:
-                sendgrid_email_sent.send(
-                    sender=self.__class__, message=msg, fail_flag=fail_flag
-                )
-        return success
-
-    def _create_sg_attachment(self, django_attch: DjangoAttachment) -> Attachment:
-        """
-        Handles the conversion between a django attachment object and a sendgrid attachment object.
-        Due to differences between sendgrid's API versions, use this method when constructing attachments to ensure
-        that attachments get properly instantiated.
-        """
-
-        def set_prop(attachment, prop_name, value):
-            if SENDGRID_5:
-                setattr(attachment, prop_name, value)
-            else:
-                if prop_name == "filename":
-                    prop_name = "name"
-                setattr(attachment, "file_{}".format(prop_name), value)
-
-        sg_attch = Attachment()
-
-        if isinstance(django_attch, MIMEBase):
-            filename = django_attch.get_filename()
-            if not filename:
-                ext = mimetypes.guess_extension(django_attch.get_content_type())
-                filename = "part-{0}{1}".format(uuid.uuid4().hex, ext)
-            set_prop(sg_attch, "filename", filename)
-            # todo: Read content if stream?
-            set_prop(sg_attch, "content", django_attch.get_payload().replace("\n", ""))
-
-            # Content-type handling.  Includes the 'method' param.
-            content_type = django_attch.get_content_type()
-            method = django_attch.get_param("method")
-            if method:
-                if content_type.strip()[-1] != ";":
-                    content_type += ";"
-                content_type += f" method={method};"
-            set_prop(sg_attch, "type", content_type)
-
-            content_id = django_attch.get("Content-ID")
-            if content_id:
-                # Strip brackets since sendgrid's api adds them
-                if content_id.startswith("<") and content_id.endswith(">"):
-                    content_id = content_id[1:-1]
-                # These 2 properties did not change in v6, so we set them the usual way
-                sg_attch.content_id = content_id
-                sg_attch.disposition = "inline"
-
-        else:
-            filename, content, mimetype = django_attch
-
-            set_prop(sg_attch, "filename", filename)
-
-            # todo: Read content if stream?
-
-            if isinstance(content, str):
-                content = content.encode()
-
-            set_prop(sg_attch, "content", base64.b64encode(content).decode())
-            set_prop(sg_attch, "type", mimetype)
-
-        return sg_attch
-
-    def _parse_email_address(self, address: str) -> Tuple[str, Optional[str]]:
-        """
-        Returns a tuple of (addr, name) from an address string
-        """
-        name, addr = email.utils.parseaddr(address)  # type: Optional[str], str
-        if not name:
-            name = None
-        return addr, name
-
-    def _build_sg_personalization(
-        self,
-        msg: EmailMessage,
-        extra_headers: Iterable[Header],
-        to: Optional[List[str]] = None,
-        existing_personalizations: Optional[Personalization] = None,
-    ) -> Personalization:
-        """
-        Constructs a Sendgrid Personalization instance / row for the given recipients.
-
-        If no "per row" personalizations are provided, the personalization data is populated
-        from msg.
-
-        Args:
-            msg: The base Django Email message object - used to fill (missing) personalization data
-            extra_headers: The non "reply-to" headers for the personalization.
-            to: The email addresses for the given personalization.
-            existing_personalizations: Personalization data, eg. dynamic_template_data or substitutions.
-                A given value should have key equivalent to the corresponding EmailMessage attr
-
-
-        Returns:
-            A sendgrid personalization instance
-        """
-
-        if existing_personalizations is None:
-            if not to:
-                raise ValueError(
-                    "Either msg.to or msg.personalizations (with recipients) must be set"
-                )
-
-            personalization = Personalization()
-            for addr in to:
-                personalization.add_to(Email(*self._parse_email_address(addr)))
-
-        elif existing_personalizations.tos:
-            personalization = existing_personalizations
-        else:
-            raise ValueError("Each msg personalization must have recipients")
-
-        if not personalization.ccs:
-            for addr in msg.cc:
-                personalization.add_cc(Email(*self._parse_email_address(addr)))
-
-        if not personalization.bccs:
-            for addr in msg.bcc:
-                personalization.add_bcc(Email(*self._parse_email_address(addr)))
-
-        if not personalization.custom_args:
-            for k, v in getattr(msg, "custom_args", {}).items():
-                personalization.add_custom_arg(CustomArg(k, v))
-
-        if self._is_transaction_template(msg):
-            if personalization.subject or msg.subject:
-                logger.warning(
-                    "Message subject is ignored in transactional template, "
-                    "please add it as template variable (e.g. {{ subject }}"
-                )
-                # See https://github.com/sendgrid/sendgrid-nodejs/issues/843
-
-        if not personalization.subject:
-            personalization.subject = msg.subject
-
-        for header in extra_headers:
-            personalization.add_header(header)
-
-        # write through the send_at attribute
-        if hasattr(msg, "send_at"):
-            if not isinstance(msg.send_at, int):
-                raise ValueError(
-                    "send_at must be an integer, got: {}; "
-                    "see https://sendgrid.com/docs/API_Reference/SMTP_API/scheduling_parameters.html#-Send-At".format(
-                        type(msg.send_at)
-                    )
-                )
-            personalization.send_at = msg.send_at
-
-        if hasattr(msg, "template_id"):
-            if not personalization.substitutions:
-                for k, v in getattr(msg, "substitutions", {}).items():
-                    personalization.add_substitution(Substitution(k, v))
-
-            dtd = personalization.dynamic_template_data or getattr(
-                msg, "dynamic_template_data", None
-            )
-            if dtd:
-                if SENDGRID_5:
-                    logger.warning(
-                        "dynamic_template_data not available in sendgrid version < 6"
-                    )
-                else:
-                    personalization.dynamic_template_data = dtd
-
-        return personalization
 
     def _build_sg_mail(self, msg: EmailMessage) -> Dict:
         """
@@ -517,5 +316,206 @@ class SendgridBackend(BaseEmailBackend):
 
         return mail.get()
 
+    def _create_sg_attachment(self, django_attch: DjangoAttachment) -> Attachment:
+        """
+        Handles the conversion between a django attachment object and a sendgrid attachment object.
+        Due to differences between sendgrid's API versions, use this method when constructing attachments to ensure
+        that attachments get properly instantiated.
+        """
+
+        def set_prop(attachment, prop_name, value):
+            if SENDGRID_5:
+                setattr(attachment, prop_name, value)
+            else:
+                if prop_name == "filename":
+                    prop_name = "name"
+                setattr(attachment, "file_{}".format(prop_name), value)
+
+        sg_attch = Attachment()
+
+        if isinstance(django_attch, MIMEBase):
+            filename = django_attch.get_filename()
+            if not filename:
+                ext = mimetypes.guess_extension(django_attch.get_content_type())
+                filename = "part-{0}{1}".format(uuid.uuid4().hex, ext)
+            set_prop(sg_attch, "filename", filename)
+            # todo: Read content if stream?
+            set_prop(sg_attch, "content", django_attch.get_payload().replace("\n", ""))
+
+            # Content-type handling.  Includes the 'method' param.
+            content_type = django_attch.get_content_type()
+            method = django_attch.get_param("method")
+            if method:
+                if content_type.strip()[-1] != ";":
+                    content_type += ";"
+                content_type += f" method={method};"
+            set_prop(sg_attch, "type", content_type)
+
+            content_id = django_attch.get("Content-ID")
+            if content_id:
+                # Strip brackets since sendgrid's api adds them
+                if content_id.startswith("<") and content_id.endswith(">"):
+                    content_id = content_id[1:-1]
+                # These 2 properties did not change in v6, so we set them the usual way
+                sg_attch.content_id = content_id
+                sg_attch.disposition = "inline"
+
+        else:
+            filename, content, mimetype = django_attch
+
+            set_prop(sg_attch, "filename", filename)
+
+            # todo: Read content if stream?
+
+            if isinstance(content, str):
+                content = content.encode()
+
+            set_prop(sg_attch, "content", base64.b64encode(content).decode())
+            set_prop(sg_attch, "type", mimetype)
+
+        return sg_attch
+
+    def _parse_email_address(self, address: str) -> Tuple[str, Optional[str]]:
+        """
+        Returns a tuple of (addr, name) from an address string
+        """
+        name, addr = email.utils.parseaddr(address)  # type: Optional[str], str
+        if not name:
+            name = None
+        return addr, name
+
     def _is_transaction_template(self, msg: EmailMessage) -> bool:
         return SENDGRID_6 and hasattr(msg, "template_id")
+
+    @staticmethod
+    def _write_to_stream(stream: io.TextIOBase, message: EmailMessage) -> None:
+        """
+        Internal method used to serialize an email in plaintext to a stream
+        """
+        assert stream is not None
+
+        msg = message.message()
+        msg_data = msg.as_bytes()
+        charset = (
+            msg.get_charset().get_output_charset() if msg.get_charset() else "utf-8"
+        )
+        msg_data = msg_data.decode(charset)
+        stream.write("%s\n" % msg_data)
+        stream.write("-" * 79)
+        stream.write("\n")
+
+    def echo_to_output_stream(self, email_messages: Iterable[EmailMessage]) -> None:
+        """
+        Write all messages to the stream in a thread-safe way.
+        """
+        assert self._lock is not None
+        assert self.stream is not None
+
+        if not email_messages:
+            return
+        with self._lock:
+            try:
+                stream_created = self.open()
+                for message in email_messages:
+                    self._write_to_stream(self.stream, message)
+                    self.stream.flush()  # flush after each message
+                if stream_created:
+                    self.close()
+            except Exception:
+                if not self.fail_silently:
+                    raise
+
+    def _build_sg_personalization(
+        self,
+        msg: EmailMessage,
+        extra_headers: Iterable[Header],
+        to: Optional[List[str]] = None,
+        existing_personalizations: Optional[Personalization] = None,
+    ) -> Personalization:
+        """
+        Constructs a Sendgrid Personalization instance / row for the given recipients.
+
+        If no "per row" personalizations are provided, the personalization data is populated
+        from msg.
+
+        Args:
+            msg: The base Django Email message object - used to fill (missing) personalization data
+            extra_headers: The non "reply-to" headers for the personalization.
+            to: The email addresses for the given personalization.
+            existing_personalizations: Personalization data, eg. dynamic_template_data or substitutions.
+                A given value should have key equivalent to the corresponding EmailMessage attr
+
+
+        Returns:
+            A sendgrid personalization instance
+        """
+
+        if existing_personalizations is None:
+            if not to:
+                raise ValueError(
+                    "Either msg.to or msg.personalizations (with recipients) must be set"
+                )
+
+            personalization = Personalization()
+            for addr in to:
+                personalization.add_to(Email(*self._parse_email_address(addr)))
+
+        elif existing_personalizations.tos:
+            personalization = existing_personalizations
+        else:
+            raise ValueError("Each msg personalization must have recipients")
+
+        if not personalization.ccs:
+            for addr in msg.cc:
+                personalization.add_cc(Email(*self._parse_email_address(addr)))
+
+        if not personalization.bccs:
+            for addr in msg.bcc:
+                personalization.add_bcc(Email(*self._parse_email_address(addr)))
+
+        if not personalization.custom_args:
+            for k, v in getattr(msg, "custom_args", {}).items():
+                personalization.add_custom_arg(CustomArg(k, v))
+
+        if self._is_transaction_template(msg):
+            if personalization.subject or msg.subject:
+                logger.warning(
+                    "Message subject is ignored in transactional template, "
+                    "please add it as template variable (e.g. {{ subject }}"
+                )
+                # See https://github.com/sendgrid/sendgrid-nodejs/issues/843
+
+        if not personalization.subject:
+            personalization.subject = msg.subject
+
+        for header in extra_headers:
+            personalization.add_header(header)
+
+        # write through the send_at attribute
+        if hasattr(msg, "send_at"):
+            if not isinstance(msg.send_at, int):
+                raise ValueError(
+                    "send_at must be an integer, got: {}; "
+                    "see https://sendgrid.com/docs/API_Reference/SMTP_API/scheduling_parameters.html#-Send-At".format(
+                        type(msg.send_at)
+                    )
+                )
+            personalization.send_at = msg.send_at
+
+        if hasattr(msg, "template_id"):
+            if not personalization.substitutions:
+                for k, v in getattr(msg, "substitutions", {}).items():
+                    personalization.add_substitution(Substitution(k, v))
+
+            dtd = personalization.dynamic_template_data or getattr(
+                msg, "dynamic_template_data", None
+            )
+            if dtd:
+                if SENDGRID_5:
+                    logger.warning(
+                        "dynamic_template_data not available in sendgrid version < 6"
+                    )
+                else:
+                    personalization.dynamic_template_data = dtd
+
+        return personalization
