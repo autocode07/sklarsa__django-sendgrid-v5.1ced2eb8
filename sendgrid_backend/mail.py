@@ -87,7 +87,7 @@ class SendgridBackend(BaseEmailBackend):
         sandbox_mode_in_debug = get_django_setting(
             "SENDGRID_SANDBOX_MODE_IN_DEBUG", True
         )
-        self.sandbox_mode = bool(settings.DEBUG) and bool(sandbox_mode_in_debug)
+        self.sandbox_mode = bool(sandbox_mode_in_debug) and bool(settings.DEBUG)
 
         if self.sandbox_mode:
             warnings.warn(
