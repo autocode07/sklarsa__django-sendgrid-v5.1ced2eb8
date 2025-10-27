@@ -134,9 +134,6 @@ class SendgridBackend(BaseEmailBackend):
         """
         assert self._lock is not None
         assert self.stream is not None
-
-        if not email_messages:
-            return
         with self._lock:
             try:
                 stream_created = self.open()
