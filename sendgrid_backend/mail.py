@@ -203,46 +203,6 @@ class SendgridBackend(BaseEmailBackend):
 
         sg_attch = Attachment()
 
-        if isinstance(django_attch, MIMEBase):
-            filename = django_attch.get_filename()
-            if not filename:
-                ext = mimetypes.guess_extension(django_attch.get_content_type())
-                filename = "part-{0}{1}".format(uuid.uuid4().hex, ext)
-            set_prop(sg_attch, "filename", filename)
-            # todo: Read content if stream?
-            set_prop(sg_attch, "content", django_attch.get_payload().replace("\n", ""))
-
-            # Content-type handling.  Includes the 'method' param.
-            content_type = django_attch.get_content_type()
-            method = django_attch.get_param("method")
-            if method:
-                if content_type.strip()[-1] != ";":
-                    content_type += ";"
-                content_type += f" method={method};"
-            set_prop(sg_attch, "type", content_type)
-
-            content_id = django_attch.get("Content-ID")
-            if content_id:
-                # Strip brackets since sendgrid's api adds them
-                if content_id.startswith("<") and content_id.endswith(">"):
-                    content_id = content_id[1:-1]
-                # These 2 properties did not change in v6, so we set them the usual way
-                sg_attch.content_id = content_id
-                sg_attch.disposition = "inline"
-
-        else:
-            filename, content, mimetype = django_attch
-
-            set_prop(sg_attch, "filename", filename)
-
-            # todo: Read content if stream?
-
-            if isinstance(content, str):
-                content = content.encode()
-
-            set_prop(sg_attch, "content", base64.b64encode(content).decode())
-            set_prop(sg_attch, "type", mimetype)
-
         return sg_attch
 
     def _parse_email_address(self, address: str) -> Tuple[str, Optional[str]]:
