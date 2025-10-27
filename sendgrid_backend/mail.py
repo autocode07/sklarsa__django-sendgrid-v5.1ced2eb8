@@ -54,7 +54,7 @@ else:
 logger = logging.getLogger(__name__)
 
 
-class SendgridBackend(BaseEmailBackend):
+class SendgridBackend():
     """
     Inherits from and implements the required methods of django.core.mail.backends.base.BaseEmailBackend
     using the sendgrid python api (v5.0+)
