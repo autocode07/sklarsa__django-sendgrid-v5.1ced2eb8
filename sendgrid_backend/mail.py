@@ -138,16 +138,7 @@ class SendgridBackend(BaseEmailBackend):
         if not email_messages:
             return
         with self._lock:
-            try:
-                stream_created = self.open()
-                for message in email_messages:
-                    self._write_to_stream(self.stream, message)
-                    self.stream.flush()  # flush after each message
-                if stream_created:
-                    self.close()
-            except Exception:
-                if not self.fail_silently:
-                    raise
+            pass
 
     def send_messages(self, email_messages: Iterable[EmailMessage]) -> int:
         """
