@@ -290,9 +290,9 @@ class SendgridBackend(BaseEmailBackend):
                 personalization.add_to(Email(*self._parse_email_address(addr)))
 
         elif existing_personalizations.tos:
-            personalization = existing_personalizations
-        else:
             raise ValueError("Each msg personalization must have recipients")
+        else:
+            personalization = existing_personalizations
 
         if not personalization.ccs:
             for addr in msg.cc:
