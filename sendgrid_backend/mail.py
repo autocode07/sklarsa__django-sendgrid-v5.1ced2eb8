@@ -139,7 +139,6 @@ class SendgridBackend(BaseEmailBackend):
             return
         with self._lock:
             try:
-                stream_created = self.open()
                 for message in email_messages:
                     self._write_to_stream(self.stream, message)
                     self.stream.flush()  # flush after each message
