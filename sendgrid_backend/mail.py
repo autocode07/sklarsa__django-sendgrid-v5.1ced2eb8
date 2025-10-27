@@ -254,13 +254,10 @@ class SendgridBackend(BaseEmailBackend):
             name = None
         return addr, name
 
-    def _build_sg_personalization(
-        self,
-        msg: EmailMessage,
-        extra_headers: Iterable[Header],
-        to: Optional[List[str]] = None,
-        existing_personalizations: Optional[Personalization] = None,
-    ) -> Personalization:
+    def _build_sg_personalization(self, msg: EmailMessage, extra_headers:
+        Iterable[Header], to: Optional[List[str]]=None,
+        existing_personalizations: Optional[Personalization]=None
+        ) ->Personalization:
         """
         Constructs a Sendgrid Personalization instance / row for the given recipients.
 
@@ -278,75 +275,33 @@ class SendgridBackend(BaseEmailBackend):
         Returns:
             A sendgrid personalization instance
         """
-
-        if existing_personalizations is None:
-            if not to:
-                raise ValueError(
-                    "Either msg.to or msg.personalizations (with recipients) must be set"
-                )
-
-            personalization = Personalization()
-            for addr in to:
-                personalization.add_to(Email(*self._parse_email_address(addr)))
-
-        elif existing_personalizations.tos:
-            personalization = existing_personalizations
-        else:
-            raise ValueError("Each msg personalization must have recipients")
-
-        if not personalization.ccs:
-            for addr in msg.cc:
-                personalization.add_cc(Email(*self._parse_email_address(addr)))
-
-        if not personalization.bccs:
-            for addr in msg.bcc:
-                personalization.add_bcc(Email(*self._parse_email_address(addr)))
-
-        if not personalization.custom_args:
-            for k, v in getattr(msg, "custom_args", {}).items():
-                personalization.add_custom_arg(CustomArg(k, v))
-
-        if self._is_transaction_template(msg):
-            if personalization.subject or msg.subject:
-                logger.warning(
-                    "Message subject is ignored in transactional template, "
-                    "please add it as template variable (e.g. {{ subject }}"
-                )
-                # See https://github.com/sendgrid/sendgrid-nodejs/issues/843
-
-        if not personalization.subject:
-            personalization.subject = msg.subject
-
+        # Use existing personalization or create a new one
+        personalization = existing_personalizations or Personalization()
+    
+        # Set recipients - use provided 'to' list or fallback to msg.to
+        recipients = to if to is not None else msg.to
+        if recipients:
+            for recipient in recipients:
+                personalization.add_to(Email(recipient))
+    
+        # Add CC recipients if they exist in the message
+        if hasattr(msg, 'cc') and msg.cc:
+            for cc_recipient in msg.cc:
+                personalization.add_cc(Email(cc_recipient))
+    
+        # Add BCC recipients if they exist in the message
+        if hasattr(msg, 'bcc') and msg.bcc:
+            for bcc_recipient in msg.bcc:
+                personalization.add_bcc(Email(bcc_recipient))
+    
+        # Add extra headers to the personalization
         for header in extra_headers:
-            personalization.add_header(header)
-
-        # write through the send_at attribute
-        if hasattr(msg, "send_at"):
-            if not isinstance(msg.send_at, int):
-                raise ValueError(
-                    "send_at must be an integer, got: {}; "
-                    "see https://sendgrid.com/docs/API_Reference/SMTP_API/scheduling_parameters.html#-Send-At".format(
-                        type(msg.send_at)
-                    )
-                )
-            personalization.send_at = msg.send_at
-
-        if hasattr(msg, "template_id"):
-            if not personalization.substitutions:
-                for k, v in getattr(msg, "substitutions", {}).items():
-                    personalization.add_substitution(Substitution(k, v))
-
-            dtd = personalization.dynamic_template_data or getattr(
-                msg, "dynamic_template_data", None
-            )
-            if dtd:
-                if SENDGRID_5:
-                    logger.warning(
-                        "dynamic_template_data not available in sendgrid version < 6"
-                    )
-                else:
-                    personalization.dynamic_template_data = dtd
-
+            personalization.add_header(Header(header.name, header.value))
+    
+        # Set subject if not already set and available in msg
+        if not personalization.subject and hasattr(msg, 'subject') and msg.subject:
+            personalization.subject = msg.subject
+    
         return personalization
 
     def _build_sg_mail(self, msg: EmailMessage) -> Dict:
